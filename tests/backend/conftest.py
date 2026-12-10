@@ -12,6 +12,23 @@ server_path = Path(__file__).parent.parent.parent / "server"
 sys.path.insert(0, str(server_path))
 
 from main import app
+from mock_data import restock_orders, api_tasks
+
+
+@pytest.fixture(autouse=True)
+def reset_restock_orders():
+    """Clear submitted restock orders after each test so POSTs don't leak between tests."""
+    yield
+    # Slice-assign to mutate in place: main.py holds a reference to this same list object
+    restock_orders[:] = []
+
+
+@pytest.fixture(autouse=True)
+def reset_api_tasks():
+    """Clear API-created tasks after each test so POSTs don't leak between tests."""
+    yield
+    # Slice-assign to mutate in place: main.py holds a reference to this same list object
+    api_tasks[:] = []
 
 
 @pytest.fixture

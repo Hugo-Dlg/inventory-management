@@ -1,8 +1,9 @@
+from datetime import date, timedelta
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Optional
-from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from typing import List, Literal, Optional
+from pydantic import BaseModel, Field
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, restock_orders, api_tasks
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -89,6 +90,58 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    # Purchasing data used by restocking; Optional so older data files still validate
+    unit_cost: Optional[float] = None
+    supplier: Optional[str] = None
+    lead_time_days: Optional[int] = None
+
+class RestockLine(BaseModel):
+    item_sku: str
+    quantity: int = Field(ge=1)
+
+class CreateRestockOrderRequest(BaseModel):
+    budget: float = Field(ge=0)
+    items: List[RestockLine]
+
+class RestockOrderItem(BaseModel):
+    item_sku: str
+    item_name: str
+    supplier: Optional[str] = None
+    quantity: int
+    unit_cost: float
+    line_total: float
+    lead_time_days: int
+
+class RestockOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockOrderItem]
+    total_cost: float
+    budget: float
+    status: str
+    submitted_date: str
+    lead_time_days: int
+    expected_delivery: str
+
+# The client's task objects use camelCase (dueDate), matching its built-in mock tasks,
+# so the field is named dueDate here rather than converted from snake_case.
+class CreateTaskRequest(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    title: str = Field(min_length=1, max_length=200)
+    priority: Literal["low", "medium", "high"] = "medium"
+    dueDate: date
+
+class Task(BaseModel):
+    id: int
+    title: str
+    priority: Literal["low", "medium", "high"]
+    dueDate: date
+    status: Literal["pending", "completed"]
+
+# The client ships mock tasks with ids 1-4 and treats any id found in that list as a
+# mock task (toggle/delete stay local). API task ids start above that range so they
+# can never be mistaken for a mock task.
+FIRST_API_TASK_ID = 1000
 
 class BacklogItem(BaseModel):
     id: str
@@ -165,6 +218,105 @@ def get_order(order_id: str):
 def get_demand_forecasts():
     """Get demand forecasts"""
     return demand_forecasts
+
+@app.post("/api/restock-orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Submit a restocking order built from demand forecast items"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+
+    skus = [line.item_sku for line in request.items]
+    if len(set(skus)) != len(skus):
+        raise HTTPException(status_code=400, detail="Duplicate SKUs in order")
+
+    forecasts_by_sku = {f["item_sku"]: f for f in demand_forecasts}
+    lines = []
+    for line in request.items:
+        forecast = forecasts_by_sku.get(line.item_sku)
+        if not forecast:
+            raise HTTPException(status_code=400, detail=f"Unknown SKU {line.item_sku}")
+        if forecast.get("unit_cost") is None or forecast.get("lead_time_days") is None:
+            raise HTTPException(status_code=400, detail=f"SKU {line.item_sku} has no purchasing data")
+        # Price and lead time come from server data, never from the client, so the
+        # budget check below cannot be bypassed by a tampered request.
+        lines.append({
+            "item_sku": line.item_sku,
+            "item_name": forecast["item_name"],
+            "supplier": forecast.get("supplier"),
+            "quantity": line.quantity,
+            "unit_cost": forecast["unit_cost"],
+            "line_total": round(line.quantity * forecast["unit_cost"], 2),
+            "lead_time_days": forecast["lead_time_days"],
+        })
+
+    total_cost = round(sum(l["line_total"] for l in lines), 2)
+    if total_cost > request.budget:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Order total {total_cost:.2f} exceeds budget {request.budget:.2f}"
+        )
+
+    # Items ship separately, so the order is complete when the slowest item arrives
+    lead_time_days = max(l["lead_time_days"] for l in lines)
+    today = date.today()
+    sequence = len(restock_orders) + 1
+    new_order = {
+        "id": f"RST-{sequence:04d}",
+        "order_number": f"RST-{today:%Y%m%d}-{sequence:03d}",
+        "items": lines,
+        "total_cost": total_cost,
+        "budget": request.budget,
+        "status": "Submitted",
+        "submitted_date": today.isoformat(),
+        "lead_time_days": lead_time_days,
+        "expected_delivery": (today + timedelta(days=lead_time_days)).isoformat(),
+    }
+    restock_orders.append(new_order)
+    return new_order
+
+@app.get("/api/restock-orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """Get submitted restock orders, newest first"""
+    return list(reversed(restock_orders))
+
+def _find_task(task_id: int) -> dict:
+    for task in api_tasks:
+        if task["id"] == task_id:
+            return task
+    raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get tasks created through the API, newest first (the client prepends new tasks the same way)"""
+    return list(reversed(api_tasks))
+
+@app.post("/api/tasks", response_model=Task, status_code=201)
+def create_task(request: CreateTaskRequest):
+    """Create a task"""
+    # max()-based rather than len()-based so ids stay unique after deletions
+    next_id = max((t["id"] for t in api_tasks), default=FIRST_API_TASK_ID - 1) + 1
+    new_task = {
+        "id": next_id,
+        "title": request.title,
+        "priority": request.priority,
+        "dueDate": request.dueDate,
+        "status": "pending",
+    }
+    api_tasks.append(new_task)
+    return new_task
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: int):
+    """Toggle a task between pending and completed (the client sends no body)"""
+    task = _find_task(task_id)
+    task["status"] = "completed" if task["status"] == "pending" else "pending"
+    return task
+
+@app.delete("/api/tasks/{task_id}", status_code=204)
+def delete_task(task_id: int):
+    """Delete a task"""
+    task = _find_task(task_id)
+    api_tasks.remove(task)
 
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():

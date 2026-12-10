@@ -69,6 +69,9 @@ npm install && npm run dev
 - Data: `server/data/*.json`
 - Styles: `client/src/App.vue`
 
+## Code Comments
+- Always document non-obvious logic changes with comments (explain the why: workarounds, edge cases, data-shape assumptions). Skip comments for self-evident code.
+
 ## Design System
 - Colors: Slate/gray (#0f172a, #64748b, #e2e8f0)
 - Status: green/blue/yellow/red
