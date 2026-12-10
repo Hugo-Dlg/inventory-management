@@ -35,5 +35,14 @@ recent_transactions = load_json_file('transactions.json')
 # Load purchase orders
 purchase_orders = load_json_file('purchase_orders.json')
 
+# Restock orders submitted at runtime. Not loaded from disk, so they are lost on restart.
+# main.py imports this list by name: always mutate it in place (append / slice-assign),
+# never rebind it, or the two modules would stop sharing the same list.
+restock_orders = []
+
+# Tasks created through the API at runtime. Not loaded from disk, so they are lost on restart.
+# Same rule as restock_orders: main.py shares this list by name, so only mutate it in place.
+api_tasks = []
+
 # All data is now loaded from JSON files in the data/ directory
 # This allows for easier maintenance and updates of the sample data
